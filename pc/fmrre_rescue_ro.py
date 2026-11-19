@@ -2,6 +2,32 @@
 (it is translated too when it is a known message), "{w}" for one word. Used by fmrre_rescue.T()."""
 
 RO = {
+    "the phone in Download mode didn't answer": "telefonul din modul Download nu a răspuns",
+    "this is not a Samsung in Download mode (answer {})": "acesta nu e un Samsung în modul Download (răspuns {})",
+    "(dry run: nothing written)": "(simulare: nu s-a scris nimic)",
+    "(this recovery has no sha256sum / md5sum: the copy can't be checked before writing)":
+        "(acest recovery nu are sha256sum / md5sum: copia nu poate fi verificată înainte de scriere)",
+    "still wrong ({}) - putting the previous recovery back": "tot greșit ({}) - pun la loc recovery-ul de dinainte",
+    "the check after writing failed ({}) - writing once more": "verificarea de după scriere a eșuat ({}) - mai scriu o dată",
+    "written and checked: {}": "scris și verificat: {}",
+    "4. Writing it from the recovery that runs now (what its own Install Image does)":
+        "4. Îl scriu din recovery-ul care rulează acum (ce face și Install Image al lui)",
+    "Copying the image to the phone failed: {}": "Copierea imaginii pe telefon a eșuat: {}",
+    "Done: the phone restarts into FMRRE. The previous recovery is kept in {}":
+        "Gata: telefonul repornește în FMRRE. Recovery-ul de dinainte e păstrat în {}",
+    "FMRRE ({} MB) doesn't fit the recovery partition ({} MB)": "FMRRE ({} MB) nu încape în partiția recovery ({} MB)",
+    "The copy on the phone is damaged (checksum differs) - nothing was written. Try another USB cable or port.":
+        "Copia de pe telefon e deteriorată (suma de control diferă) - nu s-a scris nimic. Încearcă alt cablu sau alt port USB.",
+    "The previous recovery is kept in {} (to go back: python pc\\odin.py flash <its .tar.md5>)":
+        "Recovery-ul de dinainte e păstrat în {} (ca să revii: python pc\\odin.py flash <fișierul lui .tar.md5>)",
+    "Write FMRRE to the RECOVERY partition and restart into it?": "Scriu FMRRE în partiția RECOVERY și repornesc în el?",
+    "Writing FMRRE failed ({}). The previous recovery was {}. Nothing else on the phone was touched.":
+        "Scrierea FMRRE a eșuat ({}). Recovery-ul de dinainte a fost {}. Nimic altceva de pe telefon nu a fost atins.",
+    "put back": "pus la loc",
+    "{}\nRestart Download mode (hold Volume Down + Power about 7 s until the screen goes off, then at once Volume Down + "
+    "Bixby + Power, then Volume Up) and flash the image that was made:\n   python pc\\odin.py flash \"{}\"":
+        "{}\nRepornește modul Download (ține Volum jos + Pornire vreo 7 s până se stinge ecranul, apoi imediat Volum jos + "
+        "Bixby + Pornire, apoi Volum sus) și scrie imaginea făcută:\n   python pc\\odin.py flash \"{}\"",
     "waiting for Download mode...": "aștept modul Download...",
     "No phone in Download mode showed up. Samsung's USB driver installed? Odin closed? Then start Download mode by hand and "
     "run this again with the phone in Download mode and --base the image it made: {}":

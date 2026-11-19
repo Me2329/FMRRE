@@ -45,6 +45,10 @@ class OdinError(Exception):
     pass
 
 
+class OdinNoAnswer(OdinError):
+    """A port opened but the bootloader didn't answer the handshake (it takes it once per session)."""
+
+
 def control(kind, request, *args):
     """A control message: always 1024 bytes, little-endian integers."""
     b = bytearray(CONTROL_SIZE)
@@ -137,9 +141,12 @@ class Odin:
 
     def handshake(self):
         self.t.write(b"ODIN")
-        r = self._recv(4, 4.0)
+        try:
+            r = self._recv(4, 10.0)
+        except OdinError:
+            raise OdinNoAnswer("the phone in Download mode didn't answer")
         if r != b"LOKE":
-            raise OdinError("this is not a Samsung in Download mode (answer %r)" % r)
+            raise OdinNoAnswer("this is not a Samsung in Download mode (answer %r)" % r)
 
     def begin(self):
         self.handshake()
@@ -490,7 +497,7 @@ def candidates():
 
 def connect(port=None, log=print):
     """Open the phone in Download mode: the port given, or the first one that answers the handshake."""
-    tried = []
+    tried, silent = [], None
     cands = [(port, (lambda: WinSerial(port)) if os.name == "nt" else (lambda: PosixSerial(port)))] if port else candidates()
     for label, opener in cands:
         try:
@@ -504,7 +511,10 @@ def connect(port=None, log=print):
             return o
         except OdinError as e:
             tried.append("%s (%s)" % (label, e))
+            silent = silent or (e if isinstance(e, OdinNoAnswer) else None)
             t.close()
+    if silent:  # a port was there but didn't answer: not something to retry blindly
+        raise OdinNoAnswer("%s (%s)" % (silent, ", ".join(tried)))
     hint = ("Install Samsung's USB driver, close Odin / Smart Switch, and check the phone shows 'Downloading...'"
             if os.name == "nt" else "Is it in Download mode, and may you use USB devices (udev rule / sudo)?")
     raise OdinError("no phone in Download mode found%s. %s" % ((": tried " + ", ".join(tried)) if tried else "", hint))

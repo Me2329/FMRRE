@@ -27,12 +27,20 @@ From the project folder (or the installer kit), phone in **TWRP** with the cable
 ```powershell
 python pc\fmrre_rescue.py install-samsung
 ```
-It compiles FMRRE from the sources when they changed (`pc/fmrre_build.py`: zig + cmake + ninja from pip, asked
-once), reads the recovery the phone runs now over adb, builds FMRRE on it, sends the phone to Download mode and
-flashes RECOVERY itself with the Odin protocol (`pc/odin.py`, through the COM port of Samsung's USB driver - close
-Odin first). Then boot straight into recovery (keys below). The window has the same thing: *Samsung: Build +
-install FMRRE*. From the stock firmware instead: `install-samsung --base AP_G950F....tar.md5` (phone in Download
-mode). `twrp-recovery.tar.md5` (or `stock-recovery.tar.md5`) is left in the work folder to go back.
+1. compiles FMRRE from the sources when they changed (`pc/fmrre_build.py`: zig + cmake + ninja from pip, asked once);
+2. reads the recovery the phone runs now (TWRP) over adb;
+3. builds FMRRE on it - TWRP's fstab and shell stay;
+4. writes it **from TWRP itself** (what TWRP's *Install Image* does): copied to the phone, checked, written to
+   RECOVERY, read back and compared - if that check fails twice, TWRP is put back - then the phone **restarts
+   straight into FMRRE**. No Download mode, no key combos.
+
+The previous recovery is kept in `out\install-samsung\<date>\` (`twrp-recovery.tar.md5`, for Odin's AP slot or
+`python pc\odin.py flash ...`). Next time - phone in FMRRE - the same command updates FMRRE the same way.
+
+Without a custom recovery on the phone (or with `--odin`) the tool goes through **Download mode** instead and
+flashes with its own Odin protocol (`pc/odin.py`, through the COM port of Samsung's USB driver - close Odin
+first); then boot into recovery with the keys below. From the stock firmware: `install-samsung --base
+AP_G950F....tar.md5` (phone in Download mode). The window has the same: *Samsung: Build + install FMRRE*.
 
 ## Already have TWRP on the phone? (the short way - no Odin, no firmware download)
 FMRRE can take TWRP's place in TWRP's own image: TWRP's ramdisk already has a shell, a correct `twrp.fstab` for

@@ -187,8 +187,12 @@ def odin_tar(files):
 
 
 def flow_test():
-    """pc/fmrre_rescue.py install-samsung end to end: a phone in TWRP (fake adb), the built-in Odin (fake bootloader)."""
+    """pc/fmrre_rescue.py install-samsung end to end, with a phone in TWRP (a fake adb that behaves like the real
+    one, over a simulated phone): written from TWRP over adb (the default), and through Download mode (--odin)."""
+    import contextlib
+    import hashlib
     import lzma
+    import re
     import tempfile
     import fmrre_mkrecovery as mk
     import fmrre_rescue as fr
@@ -208,84 +212,153 @@ def flow_test():
     struct.pack_into("<10I", h, 8, len(k), 0, len(rd), 0, 0, 0, 0, 2048, 0, 0)
     twrp = bytes(h) + k + bytes(-len(k) % 2048) + rd + bytes(-len(rd) % 2048) + b"SEANDROIDENFORCE"
     twrp += bytes((4 << 20) - len(twrp))  # the whole partition, as dd / adb pull gives it
+    PART = "/dev/block/platform/11120000.ufs/by-name/RECOVERY"
 
+    class Phone:
+        def __init__(self):
+            self.part = bytearray(twrp)  # what RECOVERY holds
+            self.tmp = {}
+            self.calls = []
+            self.corrupt_writes = 0      # the next N dd writes to RECOVERY go wrong (to test the check)
+            self.has_sum = True
+
+    class FakeRunner:
+        dry = False
+
+        def __init__(self, ph):
+            self.ph = ph
+            self.log = lambda t: None
+            self.last_output = ""
+
+        def have(self, tool):
+            return True
+
+        def _read(self, src):
+            return bytes(self.ph.part) if src == PART else self.ph.tmp.get(src)
+
+        def call(self, tool, *args, timeout=30):
+            ph = self.ph
+            ph.calls.append((tool,) + args)
+            if args[:2] == ("shell", "getprop ro.product.cpu.abi"):
+                return 0, "arm64-v8a\n"
+            if args[0] == "shell":
+                cmd = args[1]
+                if cmd.startswith("for p in"):
+                    return 0, PART + "\n"
+                m = re.match(r"dd if=(\S+) of=(\S+) bs=\d+ 2>&1 && (?:sync && )?echo FMRRE_DD_OK$", cmd)
+                if m:
+                    src, dst = m.groups()
+                    data = self._read(src)
+                    if data is None:
+                        return 1, "dd: %s: No such file or directory" % src
+                    if dst == PART:
+                        if len(data) > len(ph.part):
+                            return 1, "dd: no space left on device"
+                        if ph.corrupt_writes:
+                            ph.corrupt_writes -= 1
+                            data = data[:1000] + bytes(len(data) - 1000)
+                        ph.part[:len(data)] = data
+                    else:
+                        ph.tmp[dst] = bytes(data)
+                    return 0, "44+1 records in\n44+1 records out\nFMRRE_DD_OK\n"
+                m = re.match(r"(cat (\S+)|head -c (\d+) (\S+)) \| sha256sum", cmd)
+                if m:
+                    if not ph.has_sum:
+                        return 127, "sh: sha256sum: not found\nsh: md5sum: not found"
+                    data = self._read(m.group(2)) if m.group(2) else self._read(m.group(4))[:int(m.group(3))]
+                    return (0, hashlib.sha256(data).hexdigest() + "  -\n") if data is not None else (1, "no such file")
+                if cmd.startswith("rm -f "):
+                    ph.tmp.pop(cmd[6:], None)
+                    return 0, ""
+                return 0, ""
+            if args[0] == "pull":
+                if args[1].startswith("/dev/block/"):
+                    return 1, "adb: error: remote object '%s' not a file or directory" % args[1]  # what real adb does
+                if args[1] in ph.tmp:
+                    open(args[2], "wb").write(ph.tmp[args[1]])
+                    return 0, "1 file pulled"
+                return 1, "adb: error: failed to stat remote object"
+            if args[0] == "push":
+                ph.tmp[args[2]] = open(args[1], "rb").read()
+                return 0, "1 file pushed"
+            return 1, "error"
+
+        def call_to_file(self, tool, path, *args, timeout=300):
+            open(path, "wb").close()
+            return 1
+
+        def write(self, tool, *args):
+            self.ph.calls.append((tool,) + args)
+            return True
+
+    def run(ph, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            binary = os.path.join(d, "recovery")
+            open(binary, "wb").write(elf() + b"FMRRE" * 1000)
+            rs = fr.Rescue(FakeRunner(ph), fr.Options(yes=True, workdir=d))  # the tool's own options
+            rs.phone.mode = "recovery"
+            err = None
+            try:
+                ok = rs.install_samsung(fmrre_bin=binary, **kw)
+            except fr.Refused as e:
+                ok, err = False, str(e)
+            built = open(os.path.join(d, "fmrre-recovery.img"), "rb").read()
+            kept = os.path.isfile(os.path.join(d, "twrp-recovery.tar.md5"))
+            return ok, err, built, kept, open(binary, "rb").read()
+
+    # 1. Default: written from TWRP over adb, checked, phone restarted into recovery. No Download mode.
+    ph = Phone()
+    ok, err, built, kept, fm = run(ph)
+    check(ok and bytes(ph.part[:len(built)]) == built and ("adb", "reboot", "recovery") in ph.calls and
+          ("adb", "reboot", "download") not in ph.calls,
+          "install-samsung from TWRP: RECOVERY holds exactly the FMRRE image, the phone restarts into it (no Download mode)" +
+          ("" if ok else ": %s" % err))
+    check(not ph.tmp, "install-samsung from TWRP: the copies in the phone's /tmp are removed")
+    files = mk.Ramdisk(mk.cpio_read(mk.ramdisk_unpack(mk.BootImage(built).sections["ramdisk"])[0]))
+    check(files.get("sbin/recovery").data == fm and files.get("etc/twrp.fstab") is not None and kept,
+          "install-samsung: FMRRE in TWRP's place, TWRP's fstab kept, TWRP saved to go back")
+
+    # 2. A write that doesn't check out twice: the previous recovery is put back, and it says so.
+    ph = Phone()
+    ph.corrupt_writes = 2
+    ok, err, built, kept, fm = run(ph)
+    check(not ok and "put back" in (err or "") and bytes(ph.part) == twrp and ("adb", "reboot", "recovery") not in ph.calls,
+          "a write that can't be verified: TWRP is put back, no restart, the error says so")
+
+    # 3. Once wrong, then right: written again and verified.
+    ph = Phone()
+    ph.corrupt_writes = 1
+    ok, err, built, kept, fm = run(ph)
+    check(ok and bytes(ph.part[:len(built)]) == built, "a write that is wrong once is written again and verified")
+
+    # 4. --odin: through Download mode with the built-in protocol (fake bootloader).
+    ph = Phone()
+    sessions = []
+
+    def fake_connect(port=None, log=print):
+        o, fake = session(new_protocol=True)
+        sessions.append(fake)
+        return o
+    real = odin.connect
+    odin.connect = fake_connect
+    odin._fake = True
+    try:
+        ok, err, built, kept, fm = run(ph, use_odin=True)
+    finally:
+        odin.connect = real
+        odin._fake = False
+    fake = sessions[0] if sessions else None
+    if fake:
+        fake.join(5)
+    check(ok and ("adb", "reboot", "download") in ph.calls and fake is not None and not fake.errors and
+          fake.written.get(11) == built and not fake.rebooted,
+          "install-samsung --odin: phone sent to Download mode, the image flashed to RECOVERY with the built-in Odin")
+
+    # 5. The real command line, as typed in PowerShell (no phone, --dry-run): no unexpected error anywhere on the way.
+    os.environ["FMRRE_NO_ODIN_PROBE"] = "1"
     with tempfile.TemporaryDirectory() as d:
         binary = os.path.join(d, "recovery")
-        open(binary, "wb").write(elf() + b"FMRRE" * 1000)
-        calls = []
-        phone_tmp = {}
-
-        class FakeRunner:
-            dry = False
-
-            def __init__(self):
-                self.log = lambda t: None
-                self.last_output = ""
-
-            def have(self, tool):
-                return True
-
-            def call(self, tool, *args, timeout=30):
-                calls.append((tool,) + args)
-                if args[:2] == ("shell", "getprop ro.product.cpu.abi"):
-                    return 0, "arm64-v8a\n"
-                part = "/dev/block/platform/11120000.ufs/by-name/RECOVERY"
-                if args[0] == "shell" and args[1].startswith("for p in"):
-                    return 0, part + "\n"
-                if args[0] == "shell" and args[1].startswith("dd if=%s of=" % part):
-                    phone_tmp[args[1].split(" of=")[1].split()[0]] = twrp
-                    return 0, "44+1 records in\n44+1 records out\nFMRRE_DD_OK\n"
-                if args[0] == "shell" and args[1].startswith("dd "):
-                    return 1, "dd: can't open: No such file or directory"
-                if args[0] == "shell":
-                    return 0, ""
-                if args[0] == "pull" and args[1].startswith("/dev/block/"):
-                    return 1, "adb: error: remote object '%s' not a file or directory" % args[1]  # what real adb does
-                if args[0] == "pull" and args[1] in phone_tmp:
-                    open(args[2], "wb").write(phone_tmp[args[1]])
-                    return 0, "1 file pulled"
-                return 1, "error"
-
-            def call_to_file(self, tool, path, *args, timeout=300):
-                open(path, "wb").close()
-                return 1
-
-            def write(self, tool, *args):
-                calls.append((tool,) + args)
-                return True
-
-        opts = fr.Options(yes=True, workdir=d)  # the tool's own options (a stand-in hid a missing attribute once)
-        rs = fr.Rescue(FakeRunner(), opts)
-        rs.phone.mode = "recovery"
-        sessions = []
-
-        def fake_connect(port=None, log=print):
-            o, phone = session(new_protocol=True)
-            sessions.append(phone)
-            return o
-        real = odin.connect
-        odin.connect = fake_connect
-        odin._fake = True
-        try:
-            ok = rs.install_samsung(fmrre_bin=binary)
-        finally:
-            odin.connect = real
-            odin._fake = False
-        phone = sessions[0]
-        phone.join(5)
-        built = open(os.path.join(d, "fmrre-recovery.img"), "rb").read()
-        check(ok and ("adb", "reboot", "download") in calls, "install-samsung: the phone's TWRP read with adb pull, phone sent to Download mode")
-        check(not phone.errors and phone.written.get(11) == built and not phone.rebooted,
-              "install-samsung: the FMRRE image built on TWRP is what lands in RECOVERY (no reboot, recovery by hand)")
-        im = mk.BootImage(built)
-        files = mk.Ramdisk(mk.cpio_read(mk.ramdisk_unpack(im.sections["ramdisk"])[0]))
-        check(files.get("sbin/recovery").data == open(binary, "rb").read() and files.get("etc/twrp.fstab") is not None,
-              "install-samsung: FMRRE in TWRP's place, TWRP's fstab kept")
-        check(os.path.isfile(os.path.join(d, "twrp-recovery.tar.md5")), "install-samsung: TWRP kept as an Odin package to go back")
-
-        # The real command line, as typed in PowerShell (no phone, --dry-run): no unexpected error anywhere on the way.
-        import contextlib
-        os.environ["FMRRE_NO_ODIN_PROBE"] = "1"
+        open(binary, "wb").write(elf() + b"FMRRE")
         base = os.path.join(d, "twrp.img")
         open(base, "wb").write(twrp)
         out = io.StringIO()

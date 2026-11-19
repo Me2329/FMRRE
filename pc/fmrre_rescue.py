@@ -1435,23 +1435,91 @@ class Rescue:
                 self.r.call("adb", "shell", "rm -f " + tmp, timeout=20)
                 if rc == 0 and good():
                     self.log("   %s -> %s (%.1f MB)" % (path, os.path.basename(dst), os.path.getsize(dst) / 1048576.0))
+                    self.rec_part, self.rec_size = path, os.path.getsize(dst)
                     return dst
                 tried.append("%s: dd ok, pull: %s" % (path, out.strip()[-160:]))
             else:
                 tried.append("%s: dd: %s" % (path, out.strip()[-160:] or "rc %d" % rc))
             if self.r.call_to_file("adb", dst, "exec-out", "cat", path, timeout=300) == 0 and good():
                 self.log("   %s -> %s (%.1f MB, exec-out)" % (path, os.path.basename(dst), os.path.getsize(dst) / 1048576.0))
+                self.rec_part, self.rec_size = path, os.path.getsize(dst)
                 return dst
         self.log("   tried:\n     " + "\n     ".join(t for t in tried[:6]))
         raise Refused("Couldn't read the phone's recovery partition over adb (needs a custom recovery - TWRP or FMRRE - "
                       "running on the phone). Or give the stock firmware: install-samsung --base AP_....tar.md5")
 
-    def install_samsung(self, base=None, rebuild=False, fmrre_bin=None, use_heimdall=False):
+    @staticmethod
+    def _digests(path):
+        import hashlib
+        h1, h2 = hashlib.sha256(), hashlib.md5()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h1.update(chunk)
+                h2.update(chunk)
+        return h1.hexdigest(), h2.hexdigest()
+
+    def _phone_digest(self, what):
+        """sha256 (or md5) of `what` on the phone: a file, or "head -c N /dev/block/..." output. None: no tool."""
+        rc, out = self.r.call("adb", "shell", "%s | sha256sum 2>/dev/null || %s | md5sum 2>/dev/null" % (what, what), timeout=180)
+        for word in out.split():
+            if re.fullmatch(r"[0-9a-f]{64}|[0-9a-f]{32}", word):
+                return word
+        return None
+
+    def flash_from_recovery(self, img, old):
+        """Write the image to RECOVERY from the custom recovery running now (what its own Install Image does),
+        checked before and after; then restart into it. The old image goes back if the write can't be verified."""
+        part, size = self.rec_part, self.rec_size
+        n = os.path.getsize(img)
+        if n > size:
+            raise Refused("FMRRE (%s MB) doesn't fit the recovery partition (%s MB)" % ("%.1f" % (n / 1048576.0), "%.1f" % (size / 1048576.0)))
+        sha, md5 = self._digests(img)
+        tmp = "/tmp/fmrre-new-recovery.img"
+        self.log("   $ adb push %s %s" % (os.path.basename(img), tmp))
+        rc, out = self.r.call("adb", "push", img, tmp, timeout=600)
+        if rc != 0:
+            raise Refused("Copying the image to the phone failed: %s" % out.strip()[-300:])
+        got = self._phone_digest("cat " + tmp)
+        if got and got not in (sha, md5):
+            raise Refused("The copy on the phone is damaged (checksum differs) - nothing was written. Try another USB cable or port.")
+        if not got:
+            self.log("   (this recovery has no sha256sum / md5sum: the copy can't be checked before writing)")
+
+        def write(src, length, digests):
+            self.log("   $ adb shell dd if=%s of=%s" % (src, part))
+            rc, out = self.r.call("adb", "shell", "dd if=%s of=%s bs=1048576 2>&1 && sync && echo FMRRE_DD_OK" % (src, part), timeout=600)
+            if "FMRRE_DD_OK" not in out:
+                return False, out.strip()[-300:]
+            back = self._phone_digest("head -c %d %s" % (length, part))
+            return back is None or back in digests, "read back: %s" % (back or "not checked (no sha256sum / md5sum)")
+
+        ok, why = write(tmp, n, (sha, md5))
+        if not ok:
+            self.log("   the check after writing failed (%s) - writing once more" % why)
+            ok, why = write(tmp, n, (sha, md5))
+        if not ok:
+            # Don't leave a phone with a damaged recovery: the previous one goes back.
+            self.log("   still wrong (%s) - putting the previous recovery back" % why)
+            osha, omd5 = self._digests(old)
+            self.r.call("adb", "push", old, "/tmp/fmrre-old-recovery.img", timeout=600)
+            back_ok, why2 = write("/tmp/fmrre-old-recovery.img", os.path.getsize(old), (osha, omd5))
+            raise Refused("Writing FMRRE failed (%s). The previous recovery was %s. Nothing else on the phone was "
+                          "touched." % (why, "put back" if back_ok else "NOT put back (%s) - flash %s in Download mode "
+                                        "(python pc\\odin.py flash ...)" % (why2, old)))
+        self.log("   written and checked: %s" % why)
+        self.r.call("adb", "shell", "rm -f " + tmp, timeout=30)
+        self.r.write("adb", "reboot", "recovery")
+        return True
+
+    def install_samsung(self, base=None, rebuild=False, fmrre_bin=None, use_heimdall=False, use_odin=False):
         here = os.path.dirname(os.path.abspath(__file__))
         sys.path.insert(0, here)
         import fmrre_build
         import fmrre_mkrecovery
         import odin
+        if not self.o.workdir:  # kept: the previous recovery is saved there to go back
+            self.o.workdir = os.path.join(fmrre_build.ROOT, "out", "install-samsung", time.strftime("%Y%m%d-%H%M%S"))
+        self.rec_part = self.rec_size = None
         m = self.phone.mode
         if not base and m == "download":
             raise Refused("The phone is already in Download mode, so its recovery can't be read. Start it in recovery (TWRP), "
@@ -1498,6 +1566,18 @@ class Rescue:
             if rc != 0:
                 raise Refused("The image couldn't be made (see above)")
         package = img[:-4] + ".tar.md5"
+        old = os.path.join(self.workdir(), "current-recovery.img")
+        # 4. From the custom recovery running now (TWRP or FMRRE): written over adb, no Download mode, no keys.
+        if m == "recovery" and (self.rec_part or self.r.dry) and not (use_odin or use_heimdall):
+            self.log("4. Writing it from the recovery that runs now (what its own Install Image does)")
+            if not self.ask("Write FMRRE to the RECOVERY partition and restart into it?"):
+                return False
+            if self.r.dry:
+                self.log("   (dry run: nothing written)")
+                return True
+            self.flash_from_recovery(img, old)
+            self.log("Done: the phone restarts into FMRRE. The previous recovery is kept in %s" % self.workdir())
+            return True
         # 4. Download mode.
         self.log("4. Download mode")
         if m in ("android", "recovery"):
@@ -1535,8 +1615,13 @@ class Rescue:
             while session is None:
                 try:
                     session = odin.connect(log=lambda t: self.log("   " + t))
+                except odin.OdinNoAnswer as e:
+                    # The bootloader takes the handshake once: asking again would only confuse it.
+                    raise Refused("%s\nRestart Download mode (hold Volume Down + Power about 7 s until the screen goes off, "
+                                  "then at once Volume Down + Bixby + Power, then Volume Up) and flash the image that was "
+                                  "made:\n   python pc\\odin.py flash \"%s\"" % (e, package))
                 except odin.OdinError as e:
-                    if time.time() > end:
+                    if time.time() > end:  # the port isn't there yet / is busy (Odin open?)
                         raise Refused(str(e))
                     time.sleep(2)
             try:
@@ -1544,6 +1629,7 @@ class Rescue:
             except odin.OdinError as e:
                 raise Refused("Flashing failed: %s\nThe phone still has its previous recovery unless the screen says otherwise. "
                               "Odin with %s does the same job." % (e, os.path.basename(package)))
+        self.log("The previous recovery is kept in %s (to go back: python pc\\odin.py flash <its .tar.md5>)" % self.workdir())
         self.log("Flashed. Now start STRAIGHT into recovery, or stock Android replaces FMRRE on its first boot:\n"
                  "   1. hold Volume Down + Power until the screen goes black\n"
                  "   2. at once switch to Volume Up + Power (+ Bixby on older models) and hold until FMRRE appears")
@@ -1758,6 +1844,7 @@ def main(argv=None):
     p.add_argument("--rebuild", action="store_true", help="compile FMRRE even when it looks up to date")
     p.add_argument("--fmrre", help="a ready FMRRE binary instead of compiling")
     p.add_argument("--heimdall", action="store_true", help="flash with Heimdall instead of the built-in Odin protocol")
+    p.add_argument("--odin", action="store_true", help="always through Download mode, even when a custom recovery runs")
     p = sub.add_parser("samsung-stock")
     p.add_argument("ap")
     p.add_argument("--parts", default=",".join(SAMSUNG_STOCK_PARTS))
@@ -1836,7 +1923,7 @@ def main(argv=None):
         elif a.cmd == "samsung-stock":
             ok = rs.samsung_stock(a.ap)
         elif a.cmd == "install-samsung":
-            ok = rs.install_samsung(a.base, a.rebuild, a.fmrre, a.heimdall)
+            ok = rs.install_samsung(a.base, a.rebuild, a.fmrre, a.heimdall, a.odin)
         elif a.cmd == "sideload":
             ok = rs.sideload(a.zip)
         elif a.cmd == "factory":

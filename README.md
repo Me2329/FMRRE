@@ -211,10 +211,12 @@ for the wrong CPU; and reads its own output back before you flash it. For a Sams
 [device/dreamlte](device/dreamlte/README.md).
 
 *Samsung, all in one* (any OS): `python pc/fmrre_rescue.py install-samsung` compiles FMRRE from this folder
-(`pc/fmrre_build.py` - zig, cmake and ninja from pip, no NDK, works on Windows), builds it on the recovery the phone
-runs now (read over adb from TWRP or FMRRE) or on `--base AP_....tar.md5`, reboots to Download mode and flashes it
-with FMRRE's own **Odin protocol** (`pc/odin.py`: PIT, sequenced parts; on Windows through the COM port of Samsung's
-driver, elsewhere libusb or the serial device) - no Odin, no Heimdall. Also a button in the PC tool's window.
+(`pc/fmrre_build.py` - zig, cmake and ninja from pip, no NDK, works on Windows) and builds it on the recovery the
+phone runs now (read over adb from TWRP or FMRRE) or on `--base AP_....tar.md5`. With a custom recovery running it
+**writes RECOVERY from there** over adb - checked before and after, the old recovery put back if the check fails -
+and restarts the phone into FMRRE: no Download mode, no keys. Otherwise (or `--odin`) it reboots to Download mode
+and flashes with FMRRE's own **Odin protocol** (`pc/odin.py`: PIT, sequenced parts; on Windows through the COM port
+of Samsung's driver, elsewhere libusb or the serial device) - no Odin, no Heimdall. Also a button in the window.
 
 *With magiskboot* (Linux / macOS; also handles `vendor_boot` images):
 ```bash

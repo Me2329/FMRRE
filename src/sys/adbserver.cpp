@@ -1,5 +1,6 @@
 #include "sys/adbserver.h"
 
+#include <cctype>
 #include <condition_variable>
 #include <deque>
 #include <dirent.h>
@@ -643,6 +644,17 @@ void serve(const std::shared_ptr<Conn>& conn) {
 
 // ---- the server ------------------------------------------------------------------------------------
 
+// Another adbd already serving this phone (TWRP's ramdisk starts its own; so do userdebug builds): FMRRE's adb then
+// stays out of the way - taking the USB function from it would only make adb come and go.
+bool otherAdbdRunning() {
+    if (device::isSim()) return false;
+    for (auto& e : util::listDir("/proc")) {
+        if (e.name.empty() || !isdigit((unsigned char)e.name[0]) || atoi(e.name.c_str()) == getpid()) continue;
+        if (util::trim(util::readLine("/proc/" + e.name + "/comm")) == "adbd") return true;
+    }
+    return false;
+}
+
 struct Server {
     Options opt;
     std::thread th;
@@ -650,6 +662,8 @@ struct Server {
     std::mutex mu;
     std::shared_ptr<Conn> conn;
     std::string status = "off";
+    bool checkedOther = false;  // USB: looked for another adbd once, at start
+    int failures = 0;           // USB link failures in a row
 
     void setStatus(const std::string& s) {
         std::lock_guard<std::mutex> l(mu);
@@ -698,14 +712,30 @@ struct Server {
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                 c->link = std::make_unique<TcpLink>(fd);
             } else {
+                if (!checkedOther) {
+                    // init starts the ramdisk's adbd around the time it starts us: give it a few seconds to show.
+                    for (int i = 0; i < 40 && !stop && !paused && !otherAdbdRunning(); i++) usleep(100 * 1000);
+                    checkedOther = true;
+                    if (otherAdbdRunning()) {
+                        setStatus("off: this ramdisk's own adbd is running (it serves adb shell / pull / push)");
+                        idle = true;
+                        return;
+                    }
+                }
                 auto u = std::make_unique<UsbLink>();
                 std::string err;
                 if (!u->open(err)) {
-                    setStatus("no USB: " + err);
                     u.reset();
+                    if (++failures >= 3) {  // not on this kernel: leave USB as it was rather than retry for ever
+                        setStatus("off: no USB link for adb (" + err + ")");
+                        idle = true;
+                        return;
+                    }
+                    setStatus("no USB yet: " + err);
                     waitQuietly(5000);
                     continue;
                 }
+                failures = 0;
                 c->link = std::move(u);
                 setStatus("ready on USB (shell, pull, push)");
             }
